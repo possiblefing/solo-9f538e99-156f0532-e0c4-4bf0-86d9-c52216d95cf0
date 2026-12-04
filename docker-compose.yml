@@ -15,6 +15,8 @@ services:
       M_POST: "${M_POST:-20}"              # 点抓包后继续接收的包数 M
       SLOT_TOTAL: "${SLOT_TOTAL:-200}"     # 共享槽位总数 S
       PACKET_SIZE: "${PACKET_SIZE:-128}"   # 样例定长报文长度（字节）
+      # 同时进行 gzip 压缩的抓包数 K（启动时设定，改后重新 up 生效）
+      GZIP_MAX_CONCURRENT: "${GZIP_MAX_CONCURRENT:-2}"
       UDP_HOST: "0.0.0.0"
       UDP_PORT: "${UDP_PORT:-9999}"
       WEB_HOST: "0.0.0.0"

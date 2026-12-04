@@ -21,8 +21,9 @@ def main() -> int:
     cfg = Config.from_env()
     log.info(
         "starting telemetry capture bench: N=%s M=%s S=%s packet_size=%sB "
-        "udp=%s:%s web=%s:%s",
+        "gzip_concurrent=%s udp=%s:%s web=%s:%s",
         cfg.n_history, cfg.m_post, cfg.slot_total, cfg.packet_size,
+        cfg.gzip_max_concurrent,
         cfg.udp_host, cfg.udp_port, cfg.web_host, cfg.web_port,
     )
     if cfg.slot_total < cfg.n_history:

@@ -33,6 +33,7 @@ class Config:
     web_host: str
     web_port: int
     sample_target_host: str  # host used by the in-page sample sender
+    gzip_max_concurrent: int = 2  # K: max captures compressed at once
 
     @classmethod
     def from_env(cls, environ: dict | None = None) -> "Config":
@@ -47,6 +48,8 @@ class Config:
             web_host=env.get("WEB_HOST", "0.0.0.0"),
             web_port=_int_env(env, "WEB_PORT", 8000),
             sample_target_host=env.get("SAMPLE_TARGET_HOST", "127.0.0.1"),
+            # Bound CPU/memory used by on-demand gzip; fixed at startup.
+            gzip_max_concurrent=min(64, _int_env(env, "GZIP_MAX_CONCURRENT", 2)),
         )
 
     def public(self) -> dict:
@@ -59,4 +62,5 @@ class Config:
             "udp_port": self.udp_port,
             "web_host": self.web_host,
             "web_port": self.web_port,
+            "gzip_max_concurrent": self.gzip_max_concurrent,
         }

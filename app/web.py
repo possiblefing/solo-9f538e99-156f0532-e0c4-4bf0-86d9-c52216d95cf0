@@ -10,16 +10,28 @@ from flask import Flask, Response, jsonify, render_template, request
 
 from . import sender as sender_mod
 from .config import Config
+from .gzip_service import (
+    GZIP_ENCODING,
+    CompressionFailed,
+    GzipService,
+    GzipSlotTimeout,
+    negotiate_encoding,
+)
 from .pool import CaptureInProgress, CaptureRejected, CaptureManager
 
 log = logging.getLogger("web")
 
 
-def _err(status: int, reason: str, message: str, details: dict | None = None):
+def _err(status: int, reason: str, message: str, details: dict | None = None,
+         headers: dict | None = None) -> Response:
     body = {"ok": False, "reason": reason, "error": message}
     if details:
         body["details"] = details
-    return jsonify(body), status
+    resp = jsonify(body)
+    resp.status_code = status
+    if headers:
+        resp.headers.update(headers)
+    return resp
 
 
 class SampleJobRegistry:
@@ -97,15 +109,40 @@ class SampleJobRegistry:
 
 
 def create_app(config: Config | None = None,
-               manager: CaptureManager | None = None) -> Flask:
+               manager: CaptureManager | None = None,
+               gzip_service: GzipService | None = None) -> Flask:
     cfg = config or Config.from_env()
     mgr = manager or CaptureManager(cfg)
+    gzip_svc = gzip_service or GzipService(cfg.gzip_max_concurrent)
     sample_jobs = SampleJobRegistry(cfg)
 
     app = Flask(__name__)
     app.json.ensure_ascii = False
     app.config["CAPTURE_MANAGER"] = mgr
+    app.config["GZIP_SERVICE"] = gzip_svc
     app.config["SAMPLE_JOBS"] = sample_jobs
+
+    def enrich_transfer(summary: dict) -> dict:
+        """Attach the actual last delivery encoding/bytes and gzip cache info."""
+        cid = summary["id"]
+        summary["transfer"] = {
+            "last_download": gzip_svc.delivery_for(cid),
+            "gzip_cache": gzip_svc.entry_info(cid),
+        }
+        return summary
+
+    def raw_pcap_response(cap, blob: bytes, *, fallback: str | None = None) -> Response:
+        headers = {
+            "Content-Disposition": f'attachment; filename="{cap.pcap_name}"',
+            "Vary": "Accept-Encoding",
+        }
+        if fallback:
+            headers["X-Gzip-Fallback"] = fallback
+        return Response(
+            blob,
+            mimetype="application/vnd.tcpdump.pcap",
+            headers=headers,
+        )
 
     # ------------------------------------------------------------------ page
     @app.get("/")
@@ -120,7 +157,10 @@ def create_app(config: Config | None = None,
     # ----------------------------------------------------------------- stats
     @app.get("/api/stats")
     def api_stats():
-        return jsonify({"ok": True, "stats": mgr.stats()})
+        stats = mgr.stats()
+        stats["gzip"] = gzip_svc.stats()
+        stats["captures"] = [enrich_transfer(c) for c in stats["captures"]]
+        return jsonify({"ok": True, "stats": stats})
 
     # -------------------------------------------------------------- captures
     @app.post("/api/captures")
@@ -135,14 +175,16 @@ def create_app(config: Config | None = None,
     @app.get("/api/captures")
     def api_list_captures():
         return jsonify({"ok": True,
-                        "captures": [mgr.capture_summary(c) for c in mgr.list_captures()]})
+                        "captures": [enrich_transfer(mgr.capture_summary(c))
+                                     for c in mgr.list_captures()]})
 
     @app.get("/api/captures/<cid>")
     def api_capture_detail(cid: str):
         cap = mgr.get_capture(cid)
         if cap is None:
             return _err(404, "NOT_FOUND", "抓包记录不存在")
-        return jsonify({"ok": True, "capture": mgr.capture_summary(cap, detail=True)})
+        return jsonify({"ok": True,
+                        "capture": enrich_transfer(mgr.capture_summary(cap, detail=True))})
 
     @app.get("/api/captures/<cid>/pcap")
     def api_download_pcap(cid: str):
@@ -153,10 +195,75 @@ def create_app(config: Config | None = None,
             blob = mgr.pcap_bytes(cid)
         except CaptureInProgress:
             return _err(409, "NOT_READY", "抓包仍在收集中，PCAP 尚未生成")
+
+        decision = negotiate_encoding(request.headers.get("Accept-Encoding"))
+
+        # No gzip accepted (missing header, identity only, gzip;q=0, ...):
+        # serve the sealed original byte-for-byte, filename unchanged.
+        if not decision.wants_gzip:
+            gzip_svc.record_delivery(cid, "identity", len(blob), len(blob))
+            return raw_pcap_response(cap, blob)
+
+        # All compression slots occupied: a client that also accepts raw gets
+        # the original immediately (documented policy); a gzip-only client
+        # falls through to the single-flight queue and waits for a slot.
+        if decision.raw_accepted and not gzip_svc.slots_available():
+            log.info("pcap %s: gzip slots full (%s/%s active); "
+                     "dual-encoding client -> raw immediately",
+                     cid[:8], gzip_svc.active_count, gzip_svc.max_concurrent)
+            gzip_svc.record_delivery(
+                cid, "identity", len(blob), len(blob), fallback="slots-busy")
+            return raw_pcap_response(cap, blob, fallback="slots-busy")
+
+        try:
+            entry = gzip_svc.get_gzip(cid, blob)
+        except CompressionFailed as exc:
+            if decision.raw_accepted:
+                # Compression failed but the client can take the original:
+                # deliver raw as usual, marked via a response header.
+                log.warning("pcap %s: gzip failed (%r); raw-capable client "
+                            "-> send original PCAP", cid[:8], exc.original)
+                gzip_svc.record_delivery(
+                    cid, "identity", len(blob), len(blob),
+                    fallback="compression-failed")
+                return raw_pcap_response(cap, blob,
+                                         fallback="compression-failed")
+            # gzip-only client: cannot fall back -> ask for a retry.
+            log.warning("pcap %s: gzip failed and client accepts only gzip: %r",
+                        cid[:8], exc.original)
+            return _err(
+                503, "GZIP_COMPRESS_FAILED",
+                "PCAP 的 gzip 压缩失败，无法按 gzip 交付正文；请稍后重试。"
+                "若客户端支持原文，可发送请求头 "
+                "`Accept-Encoding: identity` 直接下载原 PCAP。",
+                {"capture_id": cid, "retryable": True},
+                headers={"Retry-After": "2"},
+            )
+        except GzipSlotTimeout as exc:
+            return _err(
+                503, "GZIP_SLOT_BUSY",
+                f"gzip 压缩名额等待超时（{exc.detail}），请稍后重试。",
+                {"capture_id": cid, "retryable": True},
+                headers={"Retry-After": "5"},
+            )
+
+        # Actual wire body is the gzip artifact; the filename stays the
+        # original .pcap name so clients decode transparently to the exact
+        # same PCAP bytes.
+        gzip_svc.record_delivery(
+            cid, GZIP_ENCODING, entry.compressed_size, entry.original_size)
+        headers = {
+            "Content-Disposition": f'attachment; filename="{cap.pcap_name}"',
+            "Content-Encoding": GZIP_ENCODING,
+            "Vary": "Accept-Encoding",
+            "X-Gzip-Original-Size": str(entry.original_size),
+            "X-Gzip-Compressed-Size": str(entry.compressed_size),
+            "X-Gzip-Compress-Ms": f"{entry.elapsed_ms:.1f}",
+        }
         return Response(
-            blob,
+            entry.body,
             mimetype="application/vnd.tcpdump.pcap",
-            headers={"Content-Disposition": f'attachment; filename="{cap.pcap_name}"'},
+            headers=headers,
         )
 
     @app.delete("/api/captures/<cid>")
@@ -167,7 +274,11 @@ def create_app(config: Config | None = None,
             return _err(404, "NOT_FOUND", "抓包记录不存在")
         except CaptureInProgress:
             return _err(409, "IN_PROGRESS", "抓包仍在收集中，完成后才能删除")
-        return jsonify({"ok": True, "stats": mgr.stats()})
+        gzip_svc.invalidate(cid)
+        stats = mgr.stats()
+        stats["gzip"] = gzip_svc.stats()
+        stats["captures"] = [enrich_transfer(c) for c in stats["captures"]]
+        return jsonify({"ok": True, "stats": stats})
 
     # -------------------------------------------------------- sample sender
     @app.post("/api/sample/send")

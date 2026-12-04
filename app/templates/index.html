@@ -30,7 +30,8 @@
     <span class="chip">总槽 S = <b id="cfg-s">–</b></span>
     <span class="chip">定长报文 = <b id="cfg-size">–</b> B</span>
     <span class="chip">UDP 端口 = <b id="cfg-udp">–</b></span>
-    <span class="chip chip-hint">N / M / S 仅在启动时由环境变量设定</span>
+    <span class="chip chip-gzip">gzip 并发 K = <b id="cfg-gzip">–</b></span>
+    <span class="chip chip-hint">N / M / S / K 仅在启动时由环境变量设定</span>
   </section>
 
   <div id="banner" class="banner hidden" role="alert"></div>
@@ -80,6 +81,32 @@
     </div>
   </section>
 
+  <section class="panel panel-gzip">
+    <div class="panel-head">
+      <h2>gzip 下载压缩池（弱链路协商）</h2>
+      <span class="panel-meta" id="gzip-meta">–</span>
+    </div>
+    <div class="gzip-grid" id="gzip-grid">
+      <div class="gzip-stat"><b id="gz-active">0/–</b><span>压缩中 / 名额 K</span></div>
+      <div class="gzip-stat"><b id="gz-cached">0</b><span>gzip 缓存抓包数</span></div>
+      <div class="gzip-stat"><b id="gz-runs">0</b><span>实际压缩次数</span></div>
+      <div class="gzip-stat"><b id="gz-hits">0</b><span>缓存命中</span></div>
+      <div class="gzip-stat"><b id="gz-coalesced">0</b><span>同份并发合并</span></div>
+      <div class="gzip-stat"><b id="gz-fallback">0</b><span>满额/失败回落原文</span></div>
+      <div class="gzip-stat"><b id="gz-failures">0</b><span>压缩失败</span></div>
+      <div class="gzip-stat"><b id="gz-downloads">0 / 0</b><span>gzip / 原文下载次数</span></div>
+    </div>
+    <p class="help gzip-help">
+      下载按 <code>Accept-Encoding</code> 协商：支持 gzip 的客户端收到
+      <code>Content-Encoding: gzip</code>（<b>文件名仍是 .pcap</b>，客户端透明解压后与原 PCAP 逐字节一致）；
+      未声明编码或仅接受 <code>identity</code> 的旧客户端直接取原件。缓存按
+      <code>(抓包, 编码)</code> 区分；同一抓包的并发 gzip 请求只压缩一次。
+      同时压缩的抓包数由启动参数 <code>GZIP_MAX_CONCURRENT</code> 限定：名额满时，接受两种编码的请求可立即取原文，
+      仅收 gzip 的请求排队等名额；压缩失败时能收原文则自动发原件，否则返回 503 提示重试。
+      下表“传输”列显示每次下载<b>实际采用的编码与线上正文字节数</b>（点击下载后约 1 秒内刷新）。
+    </p>
+  </section>
+
   <section class="workgrid">
     <div class="panel action-panel">
       <div class="panel-head"><h2>发起抓包</h2></div>
@@ -126,18 +153,18 @@
   <section class="panel">
     <div class="panel-head">
       <h2>抓包记录</h2>
-      <span class="panel-meta">完成后可下载 PCAP（Wireshark 直接打开）或删除</span>
+      <span class="panel-meta">完成后可下载 PCAP（Wireshark 直接打开）或删除；“传输”列显示实际协商编码与线上字节</span>
     </div>
     <div class="table-wrap">
       <table class="data-table captures-table">
         <thead>
           <tr>
             <th>编号</th><th>状态</th><th>段落 (N+M)</th><th>进度</th>
-            <th>创建时间</th><th>PCAP 大小</th><th>操作</th>
+            <th>创建时间</th><th>PCAP 原件</th><th>传输编码 / 线上字节</th><th>操作</th>
           </tr>
         </thead>
         <tbody id="captures-tbody">
-          <tr><td colspan="7" class="empty">还没有抓包记录。</td></tr>
+          <tr><td colspan="8" class="empty">还没有抓包记录。</td></tr>
         </tbody>
       </table>
     </div>
@@ -155,12 +182,33 @@ python3 scripts/udp_sender.py --host 127.0.0.1 --port 9999 \
 # 或用 compose 自带的一次性发送服务
 docker compose --profile sender run --rm udp-sender --count 120 --jump-at 60
 
-# 自定义 N / M / 总槽
-N_HISTORY=8 M_POST=8 SLOT_TOTAL=64 WEB_PORT=8080 docker compose up --build</pre>
+# 自定义 N / M / 总槽 / gzip 并发压缩数 K（K 仅启动时设定）
+N_HISTORY=8 M_POST=8 SLOT_TOTAL=64 GZIP_MAX_CONCURRENT=1 \
+  WEB_PORT=8080 docker compose up --build
+
+# gzip 协商下载：保留线上压缩体；响应头含 Content-Encoding: gzip，
+# Content-Disposition 文件名仍是 telemetry-xxxx.pcap
+curl -sS -H 'Accept-Encoding: gzip' -D /tmp/pcap-h.txt \
+  -o /tmp/telemetry.pcap.gz \
+  http://localhost:8080/api/captures/&lt;id&gt;/pcap
+# 解压后的字节必须与不带编码的原件完全一致
+gzip -dc /tmp/telemetry.pcap.gz | cmp - \
+  &lt;(curl -sS http://localhost:8080/api/captures/&lt;id&gt;/pcap)
+# 或让 curl 按响应头自动解压，落盘即为原 PCAP
+curl -sS --compressed -o /tmp/telemetry.pcap \
+  http://localhost:8080/api/captures/&lt;id&gt;/pcap
+
+# 旧客户端 / 只收原文：不带 Accept-Encoding（或 identity）直接取原件
+curl -sS -H 'Accept-Encoding: identity' -o telemetry.pcap \
+  http://localhost:8080/api/captures/&lt;id&gt;/pcap
+
+# 一键演示：协商矩阵 + 同份并发合并 + 压缩池统计
+python3 scripts/gzip_demo.py --base http://127.0.0.1:8080 --udp-port 9999</pre>
   </section>
 
   <footer class="footer">
-    遥测抓包台 · Flask + 原生 UDP 线程 + 手写 PCAP(Ethernet/IPv4/UDP) · 槽位在滚动留存 / 进行中抓包正文 / 预留名额间共享
+    遥测抓包台 · Flask + 原生 UDP 线程 + 手写 PCAP(Ethernet/IPv4/UDP) · 槽位在滚动留存 / 进行中抓包正文 / 预留名额间共享 ·
+    下载按 Accept-Encoding 协商 gzip（同份并发合并、启动限并发）或原文
   </footer>
 </main>
 

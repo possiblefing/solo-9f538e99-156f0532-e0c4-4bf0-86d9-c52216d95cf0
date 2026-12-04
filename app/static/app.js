@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 const els = {
   liveDot: $("live-dot"), udpStatus: $("udp-status"), clock: $("clock"),
   cfgN: $("cfg-n"), cfgM: $("cfg-m"), cfgS: $("cfg-s"), cfgSize: $("cfg-size"), cfgUdp: $("cfg-udp"),
+  cfgGzip: $("cfg-gzip"),
   helpN: $("help-n"), helpM: $("help-m"),
   banner: $("banner"),
   statTotal: $("stat-total"), statRolling: $("stat-rolling"), statRollingN: $("stat-rolling-n"),
@@ -13,6 +14,10 @@ const els = {
   slotText: $("slot-text"), segUsed: $("seg-used"), segReserved: $("seg-reserved"),
   legendUsed: $("legend-used"), legendReserved: $("legend-reserved"), legendFree: $("legend-free"),
   rejectionNote: $("rejection-note"),
+  gzipMeta: $("gzip-meta"),
+  gzActive: $("gz-active"), gzCached: $("gz-cached"), gzRuns: $("gz-runs"),
+  gzHits: $("gz-hits"), gzCoalesced: $("gz-coalesced"), gzFallback: $("gz-fallback"),
+  gzFailures: $("gz-failures"), gzDownloads: $("gz-downloads"),
   btnCapture: $("btn-capture"), captureHint: $("capture-hint"),
   senderForm: $("sender-form"), sendCount: $("send-count"), sendInterval: $("send-interval"),
   sendSize: $("send-size"), sendJump: $("send-jump"), btnSend: $("btn-send-sample"),
@@ -68,9 +73,29 @@ function renderConfig(cfg) {
   els.cfgS.textContent = cfg.slot_total;
   els.cfgSize.textContent = cfg.packet_size;
   els.cfgUdp.textContent = `${cfg.udp_port}`;
+  els.cfgGzip.textContent = cfg.gzip_max_concurrent ?? "–";
   els.helpN.textContent = cfg.n_history;
   els.helpM.textContent = cfg.m_post;
   if (!els.sendSize.value) els.sendSize.value = cfg.packet_size;
+}
+
+function renderGzipPool(gz) {
+  if (!gz) return;
+  els.gzActive.textContent = `${gz.active}/${gz.max_concurrent}`;
+  els.gzActive.className = gz.active > 0 ? "gzip-busy" : "";
+  els.gzCached.textContent = gz.cached_captures;
+  els.gzRuns.textContent = gz.compress_runs;
+  els.gzHits.textContent = gz.cache_hits;
+  els.gzCoalesced.textContent = gz.coalesced_requests;
+  els.gzFallback.textContent =
+    (gz.raw_fallback_slots_busy || 0) + (gz.raw_fallback_compression_failed || 0);
+  els.gzFailures.textContent = gz.failures;
+  els.gzFailures.className = gz.failures > 0 ? "gzip-err" : "";
+  els.gzDownloads.textContent = `${gz.gzip_downloads} / ${gz.raw_downloads}`;
+  const queue = gz.queued_jobs ? ` · 排队任务 ${gz.queued_jobs}` : "";
+  const last = gz.last_compress_ms ? ` · 上次压缩 ${gz.last_compress_ms} ms` : "";
+  els.gzipMeta.textContent =
+    `名额 K=${gz.max_concurrent} · 压缩中 ${gz.active} · 缓存 ${gz.cached_captures} 份${queue}${last}`;
 }
 
 function renderStats(stats) {
@@ -101,6 +126,8 @@ function renderStats(stats) {
   } else {
     els.rejectionNote.textContent = stats.rejected_count ? `累计拒绝 ${stats.rejected_count} 次` : "";
   }
+
+  renderGzipPool(stats.gzip);
 
   // rolling table (newest first)
   const rows = [...stats.rolling].reverse();
@@ -138,9 +165,38 @@ function renderStats(stats) {
   }
 }
 
+function renderTransferCell(c) {
+  const t = c.transfer || {};
+  const dl = t.last_download;
+  const gz = t.gzip_cache || {};
+  if (dl) {
+    const isGzip = dl.encoding === "gzip";
+    const enc = isGzip
+      ? '<span class="enc-badge enc-gzip">gzip</span>'
+      : '<span class="enc-badge enc-raw">原文</span>';
+    const saving = isGzip && dl.original_size
+      ? ` · 省 ${Math.round((1 - dl.wire_bytes / dl.original_size) * 100)}%`
+      : "";
+    const fb = dl.fallback === "slots-busy"
+      ? '<div class="transfer-fb" title="压缩名额已满，该客户端同时接受原文，已立即回原件">名额满→原文</div>'
+      : dl.fallback === "compression-failed"
+        ? '<div class="transfer-fb transfer-fb-err" title="压缩失败，已按策略回落原文">压缩失败→原文</div>'
+        : "";
+    return `<div class="transfer-cell">${enc}<span class="mono transfer-bytes">${fmtBytes(dl.wire_bytes)}</span>
+      <div class="transfer-sub">线上正文${saving} · ${fmtTime(dl.at)}${fb}</div></div>`;
+  }
+  if (gz.cached) {
+    const pct = Math.round(gz.ratio * 100);
+    return `<div class="transfer-cell"><span class="enc-badge enc-gzip enc-dim">gzip 已缓存</span>
+      <span class="mono transfer-bytes">${fmtBytes(gz.compressed_size)}</span>
+      <div class="transfer-sub">首下后约省 ${pct}%（压缩 ${gz.elapsed_ms} ms）</div></div>`;
+  }
+  return '<span class="transfer-none" title="下载时按 Accept-Encoding 协商；浏览器/curl --compressed 默认接受 gzip">待下载协商</span>';
+}
+
 function renderCaptures(captures) {
   if (!captures.length) {
-    els.capturesTbody.innerHTML = `<tr><td colspan="7" class="empty">还没有抓包记录。</td></tr>`;
+    els.capturesTbody.innerHTML = `<tr><td colspan="8" class="empty">还没有抓包记录。</td></tr>`;
     return;
   }
   els.capturesTbody.innerHTML = captures.map((c) => {
@@ -151,6 +207,7 @@ function renderCaptures(captures) {
       ? `<span class="progress-text">${c.n_history}+${c.m_post}=${c.total_packets} 包</span>`
       : `<span class="mini-progress"><i style="width:${Math.round(c.progress * 100)}%"></i></span>
          <span class="progress-text">${c.collected}/${c.m_post}</span>`;
+    const transfer = c.status === "completed" ? renderTransferCell(c) : "–";
     const actions = c.can_download
       ? `<div class="row-actions">
            <a class="btn btn-sm btn-download" href="${c.download_url}" download="${escapeHtml(c.pcap_name)}">⬇ 下载 PCAP</a>
@@ -167,6 +224,7 @@ function renderCaptures(captures) {
         <td>${progress}</td>
         <td class="mono" style="font-size:12px">${fmtTime(c.created_at)}</td>
         <td class="mono">${c.status === "completed" ? fmtBytes(c.pcap_size) : "–"}</td>
+        <td>${transfer}</td>
         <td>${actions}</td>
       </tr>`;
   }).join("");
